@@ -1,0 +1,105 @@
+import express, { type NextFunction, type Request, type Response } from "express";
+import pino from "pino";
+
+import { isAuthorized, parseApiKeys } from "./auth.js";
+import { SessionManager } from "./session-manager.js";
+import type { CreateSessionRequest } from "./types.js";
+
+const logger = pino({ level: process.env.LOG_LEVEL || "info" });
+const port = Number.parseInt(process.env.PORT || "3100", 10);
+const sessionsDir = process.env.SESSIONS_DIR || "./sessions";
+const apiKeys = parseApiKeys(process.env.API_KEY);
+
+const manager = new SessionManager(sessionsDir);
+const app = express();
+app.use(express.json({ limit: "75mb" }));
+
+app.get("/health", (_request, response) => {
+  response.json({ status: "ok", sessions: manager.health() });
+});
+
+app.use((request: Request, response: Response, next: NextFunction) => {
+  if (!apiKeys.size) {
+    response.status(503).json({ error: "API_KEY must be configured" });
+    return;
+  }
+  if (!isAuthorized(apiKeys, request.header("X-Api-Key") || undefined)) {
+    response.status(401).json({ error: "Invalid API key" });
+    return;
+  }
+  next();
+});
+
+app.post("/session/create", async (request, response, next) => {
+  try {
+    response.json(await manager.create(request.body as CreateSessionRequest));
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get("/session/:id/status", (request, response) => {
+  const session = manager.get(request.params.id);
+  if (!session) {
+    response.status(404).json({ error: "Session not found" });
+    return;
+  }
+  response.json(session);
+});
+
+app.get("/session/:id/qr", (request, response) => {
+  const session = manager.get(request.params.id);
+  if (!session?.qr_base64) {
+    response.status(404).json({ error: "No QR code available" });
+    return;
+  }
+  response.json({ qr_base64: session.qr_base64 });
+});
+
+app.post("/session/:id/disconnect", async (request, response, next) => {
+  try {
+    await manager.logout(request.params.id);
+    response.json({ success: true });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post("/session/:id/logout", async (request, response, next) => {
+  try {
+    await manager.logout(request.params.id);
+    response.json({ success: true });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post("/send/text", async (request, response, next) => {
+  try {
+    const { account_id: accountId, to, body } = request.body;
+    response.json({ message_id: await manager.sendText(accountId, to, body) });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post("/send/media", async (request, response, next) => {
+  try {
+    const { account_id: accountId, to, media_base64: mediaBase64, mimetype, filename, caption } =
+      request.body;
+    response.json({
+      message_id: await manager.sendMedia(accountId, to, mediaBase64, mimetype, filename, caption),
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.use((error: unknown, _request: Request, response: Response, _next: NextFunction) => {
+  const message = error instanceof Error ? error.message : "Unexpected error";
+  logger.warn({ error }, "Sidecar request failed");
+  response.status(400).json({ error: message });
+});
+
+await manager.restore();
+app.listen(port, () => logger.info({ port, sessionsDir }, "WhatsApp sidecar started"));
