@@ -56,6 +56,30 @@ app.get("/session/:id/qr", (request, response) => {
   response.json({ qr_base64: session.qr_base64 });
 });
 
+app.post("/session/:id/history/arm", (request, response) => {
+  response.json({ armed: false, message: "History capture is not implemented" });
+});
+
+app.post("/session/:id/history/resync", (request, response) => {
+  response.json({ started: false, message: "History capture is not implemented" });
+});
+
+app.get("/session/:id/history/status", (request, response, next) => {
+  try {
+    response.json(manager.historyStatus(request.params.id));
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get("/session/:id/history", (request, response, next) => {
+  try {
+    response.json(manager.historyPage(request.params.id));
+  } catch (error) {
+    next(error);
+  }
+});
+
 app.post("/session/:id/disconnect", async (request, response, next) => {
   try {
     await manager.logout(request.params.id);

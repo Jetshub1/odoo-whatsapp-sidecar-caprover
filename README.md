@@ -14,6 +14,8 @@ redistribute proprietary Odoo connector code.
 - QR pairing, connection status, logout, text messages, and media messages
 - JSON-RPC callbacks to Odoo for connection changes and inbound text messages
 - Container health endpoint at `GET /health`
+- Compatible empty history-import endpoints, so Odoo's post-pairing import
+  wizard completes without requesting an unsupported full history sync
 
 ## Deploy with CapRover
 
@@ -117,4 +119,5 @@ npm start
 This first release intentionally implements the portable core session and
 messaging API. It does not claim compatibility with proprietary or
 connector-specific advanced workflows such as communities, newsletters, calls,
-status stories, presence, or history import.
+status stories, presence, or full history import. The history API deliberately
+returns an empty completed import rather than returning a 404 to Odoo.

@@ -104,6 +104,30 @@ export class SessionManager {
     return result?.key.id || "";
   }
 
+  historyStatus(accountId: string): Record<string, unknown> {
+    const session = this.requireSession(accountId);
+    return {
+      available: true,
+      syncComplete: true,
+      syncing: false,
+      connected: session.status === "connected",
+      progress: 100,
+      counts: { contacts: 0, chats: 0, messages: 0 },
+      truncated: false,
+    };
+  }
+
+  historyPage(accountId: string): Record<string, unknown> {
+    this.requireSession(accountId);
+    return {
+      contacts: [],
+      chats: [],
+      messages: [],
+      nextCursor: 0,
+      done: true,
+    };
+  }
+
   private async ensureConnected(config: SessionConfig): Promise<void> {
     const existing = this.sessions.get(config.accountId);
     if (existing?.socket || existing?.reconnecting) return;
