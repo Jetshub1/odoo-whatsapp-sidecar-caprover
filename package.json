@@ -1,6 +1,6 @@
 {
   "name": "odoo-whatsapp-sidecar-caprover",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "MIT-licensed Baileys gateway for Odoo WhatsApp connectors",
   "type": "module",
   "license": "MIT",

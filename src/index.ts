@@ -82,8 +82,10 @@ app.get("/session/:id/history", (request, response, next) => {
 
 app.post("/session/:id/disconnect", async (request, response, next) => {
   try {
-    await manager.logout(request.params.id);
-    response.json({ success: true });
+    // Soft disconnect — keep credentials on disk so Connect can restore
+    // without a new QR scan. Must not call logout().
+    const ok = await manager.disconnect(request.params.id);
+    response.json({ success: ok });
   } catch (error) {
     next(error);
   }
@@ -146,7 +148,8 @@ app.post("/send/media", async (request, response, next) => {
 app.use((error: unknown, _request: Request, response: Response, _next: NextFunction) => {
   const message = error instanceof Error ? error.message : "Unexpected error";
   logger.warn({ error }, "Sidecar request failed");
-  response.status(400).json({ error: message });
+  const notConnected = /not connected|Session not found/i.test(message);
+  response.status(notConnected ? 503 : 400).json({ error: message });
 });
 
 await manager.restore();
