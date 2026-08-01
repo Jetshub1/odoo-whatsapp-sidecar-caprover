@@ -148,8 +148,10 @@ app.post("/send/media", async (request, response, next) => {
 app.use((error: unknown, _request: Request, response: Response, _next: NextFunction) => {
   const message = error instanceof Error ? error.message : "Unexpected error";
   logger.warn({ error }, "Sidecar request failed");
-  const notConnected = /not connected|Session not found/i.test(message);
-  response.status(notConnected ? 503 : 400).json({ error: message });
+  const timedOut = /timed out/i.test(message);
+  const notConnected = /not connected|Session not found|WebSocket is not open/i.test(message);
+  const status = timedOut ? 504 : notConnected ? 503 : 400;
+  response.status(status).json({ error: message });
 });
 
 await manager.restore();

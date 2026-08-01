@@ -31,6 +31,8 @@ redistribute proprietary Odoo connector code.
    API_KEY=<generate with: openssl rand -hex 32>
    SESSIONS_DIR=/data/sessions
    LOG_LEVEL=info
+   # Optional: fail sends before Odoo's 30s HTTP timeout (default 20000)
+   # SEND_TIMEOUT_MS=20000
    ```
 
 6. In **App Configs → Persistent Directories**, add a persistent volume:

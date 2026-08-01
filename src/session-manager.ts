@@ -19,6 +19,26 @@ import type { CreateSessionRequest, SessionConfig, SessionSnapshot, SessionStatu
 
 const logger = pino({ level: process.env.LOG_LEVEL || "info" });
 const baileysLogger = pino({ level: process.env.LOG_LEVEL === "debug" ? "info" : "warn" });
+/** Must stay under Odoo's HTTP read timeout (30s) so Odoo gets a JSON error, not a client timeout. */
+const SEND_TIMEOUT_MS = Number.parseInt(process.env.SEND_TIMEOUT_MS || "20000", 10);
+
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`${label} timed out after ${ms}ms — WhatsApp socket may be stuck; reconnect the account`));
+    }, ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
 
 interface ManagedSession {
   config: SessionConfig;
@@ -132,7 +152,11 @@ export class SessionManager {
     const jid = this.toJid(to);
     logger.info({ accountId, jid }, "Sending text message");
     try {
-      const result = await session.socket!.sendMessage(jid, { text: body });
+      const result = await withTimeout(
+        session.socket!.sendMessage(jid, { text: body }),
+        SEND_TIMEOUT_MS,
+        "sendText",
+      );
       const messageId = result?.key.id || "";
       if (result?.message) {
         this.messageStore.set(`${jid}|${messageId}`, result.message);
@@ -140,6 +164,7 @@ export class SessionManager {
       return messageId;
     } catch (error) {
       logger.error({ err: error, accountId, jid }, "sendText failed");
+      await this.markSocketUnhealthy(session, error);
       throw error;
     }
   }
@@ -167,7 +192,11 @@ export class SessionManager {
           : { document: buffer, mimetype, fileName: filename || "attachment" };
     logger.info({ accountId, jid, mimetype }, "Sending media message");
     try {
-      const result = await session.socket!.sendMessage(jid, message);
+      const result = await withTimeout(
+        session.socket!.sendMessage(jid, message),
+        SEND_TIMEOUT_MS,
+        "sendMedia",
+      );
       const messageId = result?.key.id || "";
       if (result?.message) {
         this.messageStore.set(`${jid}|${messageId}`, result.message);
@@ -175,6 +204,7 @@ export class SessionManager {
       return messageId;
     } catch (error) {
       logger.error({ err: error, accountId, jid, mimetype }, "sendMedia failed");
+      await this.markSocketUnhealthy(session, error);
       throw error;
     }
   }
@@ -371,7 +401,43 @@ export class SessionManager {
           "Open the account in Odoo and click Connect / Refresh Status.",
       );
     }
+    if (!this.isSocketOpen(session)) {
+      // Status can stay "connected" after a silent WS drop; force recovery.
+      void this.markSocketUnhealthy(session, new Error("WebSocket not open"));
+      throw new Error(
+        `WhatsApp WebSocket is not open for account_id=${accountId}. ` +
+          "Reconnecting — retry send in a few seconds, or click Connect in Odoo.",
+      );
+    }
     return session;
+  }
+
+  private isSocketOpen(session: ManagedSession): boolean {
+    const ws = session.socket?.ws as { readyState?: number } | undefined;
+    // WebSocket.OPEN === 1. If ws is missing, let Baileys decide.
+    if (!ws || typeof ws.readyState !== "number") return true;
+    return ws.readyState === 1;
+  }
+
+  /** After a hung/failed send, drop the dead socket and reconnect so Odoo isn't stuck. */
+  private async markSocketUnhealthy(session: ManagedSession, error: unknown): Promise<void> {
+    const message = error instanceof Error ? error.message : String(error);
+    const hung = /timed out|WebSocket not open|Connection Closed|not open/i.test(message);
+    if (!hung) return;
+    logger.warn({ accountId: session.config.accountId, message }, "Marking WhatsApp socket unhealthy");
+    try {
+      session.socket?.end(undefined);
+    } catch {
+      /* ignore */
+    }
+    session.socket = undefined;
+    if (session.status === "connected") {
+      session.status = "disconnected";
+      await this.notifyConnection(session);
+    }
+    if (session.shouldReconnect) {
+      setTimeout(() => void this.ensureConnected(session.config), 2_000);
+    }
   }
 
   private snapshot(accountId: string): SessionSnapshot {
