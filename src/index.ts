@@ -98,6 +98,30 @@ app.post("/session/:id/logout", async (request, response, next) => {
   }
 });
 
+app.get("/session/:id/blocklist", async (request, response, next) => {
+  try {
+    response.json(await manager.fetchBlocklist(request.params.id));
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post("/session/:id/contacts/:jid/block", async (request, response, next) => {
+  try {
+    response.json(await manager.updateBlockStatus(request.params.id, request.params.jid, true));
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post("/session/:id/contacts/:jid/unblock", async (request, response, next) => {
+  try {
+    response.json(await manager.updateBlockStatus(request.params.id, request.params.jid, false));
+  } catch (error) {
+    next(error);
+  }
+});
+
 app.post("/send/text", async (request, response, next) => {
   try {
     const { account_id: accountId, to, body } = request.body;

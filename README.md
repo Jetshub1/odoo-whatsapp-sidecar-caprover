@@ -12,6 +12,7 @@ redistribute proprietary Odoo connector code.
 - API-key-protected HTTP API for multiple Odoo databases/accounts
 - Persistent Baileys sessions, automatically restored after redeploy/restart
 - QR pairing, connection status, logout, text messages, and media messages
+- WhatsApp blocklist fetch / block / unblock (used by Odoo "Sync from WhatsApp")
 - JSON-RPC callbacks to Odoo for connection changes and inbound text messages
 - Container health endpoint at `GET /health`
 - Compatible empty history-import endpoints, so Odoo's post-pairing import
@@ -83,6 +84,9 @@ X-Api-Key: <API_KEY>
 | `GET` | `/session/:id/status` | Connection state |
 | `GET` | `/session/:id/qr` | Current QR data URL |
 | `POST` | `/session/:id/logout` | Logout and remove credentials |
+| `GET` | `/session/:id/blocklist` | Fetch WhatsApp blocklist JIDs |
+| `POST` | `/session/:id/contacts/:jid/block` | Block a contact |
+| `POST` | `/session/:id/contacts/:jid/unblock` | Unblock a contact |
 | `POST` | `/send/text` | Send a text message |
 | `POST` | `/send/media` | Send base64 media |
 

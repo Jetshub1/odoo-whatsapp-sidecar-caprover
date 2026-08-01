@@ -104,6 +104,24 @@ export class SessionManager {
     return result?.key.id || "";
   }
 
+  async fetchBlocklist(accountId: string): Promise<{ jids: string[] }> {
+    const session = this.requireConnected(accountId);
+    const list = await session.socket!.fetchBlocklist();
+    return {
+      jids: (list || []).filter((jid): jid is string => typeof jid === "string"),
+    };
+  }
+
+  async updateBlockStatus(
+    accountId: string,
+    jid: string,
+    block: boolean,
+  ): Promise<{ ok: boolean }> {
+    const session = this.requireConnected(accountId);
+    await session.socket!.updateBlockStatus(this.toJid(jid), block ? "block" : "unblock");
+    return { ok: true };
+  }
+
   historyStatus(accountId: string): Record<string, unknown> {
     const session = this.requireSession(accountId);
     return {
