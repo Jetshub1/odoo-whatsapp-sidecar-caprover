@@ -14,8 +14,8 @@ const manager = new SessionManager(sessionsDir);
 const app = express();
 app.use(express.json({ limit: "75mb" }));
 
-app.get("/health", (_request, response) => {
-  response.json({ status: "ok", sessions: manager.health() });
+app.get("/health", async (_request, response) => {
+  response.json(await manager.healthDetailed());
 });
 
 app.use((request: Request, response: Response, next: NextFunction) => {
@@ -126,8 +126,8 @@ app.post("/session/:id/contacts/:jid/unblock", async (request, response, next) =
 
 app.post("/send/text", async (request, response, next) => {
   try {
-    const { account_id: accountId, to, body } = request.body;
-    response.json({ message_id: await manager.sendText(accountId, to, body) });
+    const { account_id: accountId, to, body, reply_to: replyTo } = request.body;
+    response.json({ message_id: await manager.sendText(accountId, to, body, replyTo) });
   } catch (error) {
     next(error);
   }
@@ -135,10 +135,21 @@ app.post("/send/text", async (request, response, next) => {
 
 app.post("/send/media", async (request, response, next) => {
   try {
-    const { account_id: accountId, to, media_base64: mediaBase64, mimetype, filename, caption } =
-      request.body;
+    const {
+      account_id: accountId,
+      to,
+      media_base64: mediaBase64,
+      mimetype,
+      filename,
+      caption,
+      ptt,
+      gif_playback: gifPlayback,
+    } = request.body;
     response.json({
-      message_id: await manager.sendMedia(accountId, to, mediaBase64, mimetype, filename, caption),
+      message_id: await manager.sendMedia(accountId, to, mediaBase64, mimetype, filename, caption, {
+        ptt: !!ptt,
+        gifPlayback: !!gifPlayback,
+      }),
     });
   } catch (error) {
     next(error);
@@ -155,4 +166,13 @@ app.use((error: unknown, _request: Request, response: Response, _next: NextFunct
 });
 
 await manager.restore();
-app.listen(port, () => logger.info({ port, sessionsDir }, "WhatsApp sidecar started"));
+const server = app.listen(port, () => logger.info({ port, sessionsDir }, "WhatsApp sidecar started"));
+
+/** CapRover Force Rebuild sends SIGTERM — close sockets without logout/wipe so volume creds stay valid. */
+function gracefulShutdown(signal: string): void {
+  logger.info({ signal }, "Shutting down (keeping session credentials on disk)");
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 8_000).unref();
+}
+process.on("SIGTERM", () => gracefulShutdown("SIGTERM"));
+process.on("SIGINT", () => gracefulShutdown("SIGINT"));

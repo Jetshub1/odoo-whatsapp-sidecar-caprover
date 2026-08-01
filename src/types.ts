@@ -10,6 +10,7 @@ export interface SessionConfig {
   callbackUrl: string;
   webhookSecret: string;
   sendReadReceipts: boolean;
+  odooBaseUrl?: string;
 }
 
 export interface SessionSnapshot {

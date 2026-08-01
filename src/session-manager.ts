@@ -7,6 +7,7 @@ import makeWASocket, {
   fetchLatestBaileysVersion,
   fetchLatestWaWebVersion,
   makeCacheableSignalKeyStore,
+  type AnyMessageContent,
   type WAMessage,
   type WASocket,
   useMultiFileAuthState,
@@ -21,6 +22,17 @@ const logger = pino({ level: process.env.LOG_LEVEL || "info" });
 const baileysLogger = pino({ level: process.env.LOG_LEVEL === "debug" ? "info" : "warn" });
 /** Must stay under Odoo's HTTP read timeout (30s) so Odoo gets a JSON error, not a client timeout. */
 const SEND_TIMEOUT_MS = Number.parseInt(process.env.SEND_TIMEOUT_MS || "20000", 10);
+const CREDS_FILENAME = "creds.json";
+const CREDS_BACKUP_FILENAME = "creds.backup.json";
+
+/** Same fallback chain the module sidecar uses when WhatsApp rejects a platformType. */
+const BROWSER_FALLBACKS = [
+  Browsers.macOS("Safari"),
+  Browsers.macOS("Chrome"),
+  Browsers.macOS("Desktop"),
+] as const;
+
+const credsSaveQueues = new Map<string, Promise<void>>();
 
 function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -47,29 +59,111 @@ interface ManagedSession {
   qrBase64?: string;
   phoneNumber?: string;
   reconnecting: boolean;
-  /** When false, close events must not auto-reconnect (soft disconnect). */
   shouldReconnect: boolean;
+  browserIndex: number;
+  browserLocked: boolean;
 }
 
 export class SessionManager {
   private readonly sessions = new Map<string, ManagedSession>();
-  /** Minimal outbound message cache so Baileys retry / getMessage can resolve. */
   private readonly messageStore = new Map<string, WAMessage["message"]>();
-  /** LID JID → phone JID cache (e.g. 698…@lid → 6013…@s.whatsapp.net). */
   private readonly lidToPhoneCache = new Map<string, string>();
 
   constructor(private readonly sessionsDir: string) {}
 
+  /** Disk + memory health — use this to verify CapRover volume survives rebuilds. */
+  async healthDetailed(): Promise<{
+    status: string;
+    sessions: Record<string, SessionStatus>;
+    sessions_dir: string;
+    sessions_on_disk: string[];
+    persistent_hint: string;
+  }> {
+    const onDisk: string[] = [];
+    try {
+      for (const entry of await fs.readdir(this.sessionsDir, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        try {
+          await fs.access(path.join(this.sessionsDir, entry.name, CREDS_FILENAME));
+          onDisk.push(entry.name);
+        } catch {
+          /* no creds yet */
+        }
+      }
+    } catch {
+      /* dir missing */
+    }
+    return {
+      status: "ok",
+      sessions: this.health(),
+      sessions_dir: this.sessionsDir,
+      sessions_on_disk: onDisk,
+      persistent_hint: onDisk.length
+        ? "Credentials found on disk — Force Rebuild should reconnect without a new QR if this path is a CapRover persistent volume."
+        : "No creds.json on disk. Mount CapRover persistent directory /data/sessions or you will re-scan QR after every rebuild.",
+    };
+  }
+
+  health(): Record<string, SessionStatus> {
+    return Object.fromEntries(
+      [...this.sessions.entries()].map(([id, session]) => [id, session.status]),
+    );
+  }
+
+  /**
+   * Restore from disk like the module sidecar: require creds.json + config.json,
+   * restore creds.backup.json if main creds are corrupt, stagger reconnects.
+   */
   async restore(): Promise<void> {
     await fs.mkdir(this.sessionsDir, { recursive: true });
-    for (const entry of await fs.readdir(this.sessionsDir, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue;
-      const config = await this.readConfig(entry.name);
-      if (config) {
-        logger.info({ accountId: entry.name }, "Restoring WhatsApp session from disk");
+    logger.info({ sessionsDir: this.sessionsDir }, "Scanning session directory for restore");
+
+    let entries: string[] = [];
+    try {
+      entries = (await fs.readdir(this.sessionsDir, { withFileTypes: true }))
+        .filter((e) => e.isDirectory())
+        .map((e) => e.name);
+    } catch (err) {
+      logger.error({ err, sessionsDir: this.sessionsDir }, "Cannot read sessions dir");
+      return;
+    }
+
+    let restored = 0;
+    for (const accountId of entries) {
+      if (!isSafeAccountId(accountId)) continue;
+      const authDir = this.sessionDir(accountId);
+      await this.maybeRestoreCredsFromBackup(authDir);
+
+      let hasCreds = false;
+      try {
+        await fs.access(path.join(authDir, CREDS_FILENAME));
+        hasCreds = true;
+      } catch {
+        hasCreds = false;
+      }
+      if (!hasCreds) {
+        logger.warn({ accountId }, "Skipping restore: no creds.json (will need QR)");
+        continue;
+      }
+
+      const config = await this.readConfig(accountId);
+      if (!config?.callbackUrl || !config.webhookSecret) {
+        logger.warn({ accountId }, "Skipping restore: incomplete config.json");
+        continue;
+      }
+
+      try {
+        logger.info({ accountId }, "Auto-restoring WhatsApp session from disk");
         await this.ensureConnected(config);
+        restored++;
+        if (restored < entries.length) {
+          await new Promise<void>((r) => setTimeout(r, 1000));
+        }
+      } catch (err) {
+        logger.error({ err, accountId }, "Failed to auto-restore session");
       }
     }
+    logger.info({ restored, scanned: entries.length, sessionsDir: this.sessionsDir }, "Session restore finished");
   }
 
   async create(request: CreateSessionRequest): Promise<SessionSnapshot> {
@@ -86,11 +180,19 @@ export class SessionManager {
       callbackUrl,
       webhookSecret: request.webhook_secret,
       sendReadReceipts: request.send_read_receipts !== false,
+      odooBaseUrl: request.odoo_base_url,
     };
     await this.writeConfig(config);
+    await this.maybeRestoreCredsFromBackup(this.sessionDir(config.accountId));
+
     const existing = this.sessions.get(config.accountId);
     if (existing) {
       existing.shouldReconnect = true;
+      // Already live — refresh config and return without tearing down (avoids QR).
+      if (existing.socket && existing.status === "connected") {
+        existing.config = config;
+        return this.snapshot(config.accountId);
+      }
     }
     await this.ensureConnected(config);
     return this.snapshot(request.account_id);
@@ -100,16 +202,7 @@ export class SessionManager {
     return this.sessions.has(accountId) ? this.snapshot(accountId) : undefined;
   }
 
-  health(): Record<string, SessionStatus> {
-    return Object.fromEntries(
-      [...this.sessions.entries()].map(([id, session]) => [id, session.status]),
-    );
-  }
-
-  /**
-   * Soft disconnect: close the socket but keep auth on disk so Connect can
-   * restore without a new QR scan. Must NOT wipe credentials.
-   */
+  /** Soft disconnect — keep auth on disk (module behaviour). */
   async disconnect(accountId: string): Promise<boolean> {
     const session = this.sessions.get(accountId);
     if (!session) return false;
@@ -126,7 +219,7 @@ export class SessionManager {
     return true;
   }
 
-  /** Hard logout: unlink device and delete saved credentials. */
+  /** Hard logout — wipe credentials (only path that should force a new QR). */
   async logout(accountId: string): Promise<void> {
     const session = this.sessions.get(accountId);
     if (session) {
@@ -146,23 +239,32 @@ export class SessionManager {
     await fs.rm(this.sessionDir(accountId), { recursive: true, force: true });
   }
 
-  async sendText(accountId: string, to: string, body: string): Promise<string> {
+  async sendText(
+    accountId: string,
+    to: string,
+    body: string,
+    replyTo?: string,
+  ): Promise<string> {
     if (!accountId || !to || body === undefined || body === null || body === "") {
       throw new Error("account_id, to, and body are required");
     }
     const session = this.requireConnected(accountId);
     const jid = await this.resolveRecipientJid(accountId, to);
+    const quoted = replyTo
+      ? ({
+          key: { remoteJid: jid, id: replyTo },
+          message: this.messageStore.get(`${jid}|${replyTo}`),
+        } as WAMessage)
+      : undefined;
     logger.info({ accountId, jid, to }, "Sending text message");
     try {
       const result = await withTimeout(
-        session.socket!.sendMessage(jid, { text: body }),
+        session.socket!.sendMessage(jid, { text: body }, quoted ? { quoted } : undefined),
         SEND_TIMEOUT_MS,
         "sendText",
       );
       const messageId = result?.key.id || "";
-      if (result?.message) {
-        this.messageStore.set(`${jid}|${messageId}`, result.message);
-      }
+      if (result?.message) this.messageStore.set(`${jid}|${messageId}`, result.message);
       return messageId;
     } catch (error) {
       logger.error({ err: error, accountId, jid }, "sendText failed");
@@ -178,6 +280,7 @@ export class SessionManager {
     mimetype: string,
     filename?: string,
     caption?: string,
+    options?: { ptt?: boolean; gifPlayback?: boolean },
   ): Promise<string> {
     if (!accountId || !to || !mediaBase64 || !mimetype) {
       throw new Error("account_id, to, media_base64, and mimetype are required");
@@ -185,12 +288,12 @@ export class SessionManager {
     const session = this.requireConnected(accountId);
     const jid = await this.resolveRecipientJid(accountId, to);
     const buffer = Buffer.from(mediaBase64, "base64");
-    const message = mimetype.startsWith("image/")
+    const message: AnyMessageContent = mimetype.startsWith("image/")
       ? { image: buffer, caption: caption || "" }
       : mimetype.startsWith("video/")
-        ? { video: buffer, caption: caption || "" }
+        ? { video: buffer, caption: caption || "", gifPlayback: !!options?.gifPlayback }
         : mimetype.startsWith("audio/")
-          ? { audio: buffer, mimetype, ptt: false }
+          ? { audio: buffer, mimetype, ptt: !!options?.ptt }
           : { document: buffer, mimetype, fileName: filename || "attachment" };
     logger.info({ accountId, jid, to, mimetype }, "Sending media message");
     try {
@@ -200,9 +303,7 @@ export class SessionManager {
         "sendMedia",
       );
       const messageId = result?.key.id || "";
-      if (result?.message) {
-        this.messageStore.set(`${jid}|${messageId}`, result.message);
-      }
+      if (result?.message) this.messageStore.set(`${jid}|${messageId}`, result.message);
       return messageId;
     } catch (error) {
       logger.error({ err: error, accountId, jid, mimetype }, "sendMedia failed");
@@ -259,11 +360,14 @@ export class SessionManager {
   private async ensureConnected(config: SessionConfig): Promise<void> {
     const existing = this.sessions.get(config.accountId);
     if (existing?.socket || existing?.reconnecting) return;
+
     const session: ManagedSession = existing || {
       config,
       status: "connecting",
       reconnecting: false,
       shouldReconnect: true,
+      browserIndex: 0,
+      browserLocked: false,
     };
     session.config = config;
     session.reconnecting = true;
@@ -271,7 +375,11 @@ export class SessionManager {
     session.status = "connecting";
     this.sessions.set(config.accountId, session);
 
-    const { state, saveCreds } = await useMultiFileAuthState(this.sessionDir(config.accountId));
+    const authDir = this.sessionDir(config.accountId);
+    await fs.mkdir(authDir, { recursive: true });
+    await this.maybeRestoreCredsFromBackup(authDir);
+
+    const { state, saveCreds } = await useMultiFileAuthState(authDir);
     let version: [number, number, number];
     try {
       const live = await fetchLatestWaWebVersion();
@@ -281,12 +389,13 @@ export class SessionManager {
       version = fallback.version;
     }
 
+    const browserIndex = session.browserIndex % BROWSER_FALLBACKS.length;
     const socket = makeWASocket({
       auth: {
         creds: state.creds,
         keys: makeCacheableSignalKeyStore(state.keys, baileysLogger),
       },
-      browser: Browsers.macOS("Chrome"),
+      browser: BROWSER_FALLBACKS[browserIndex],
       logger: baileysLogger.child({ accountId: config.accountId }),
       printQRInTerminal: false,
       version,
@@ -298,7 +407,33 @@ export class SessionManager {
     });
     session.socket = socket;
     session.reconnecting = false;
-    socket.ev.on("creds.update", saveCreds);
+
+    socket.ev.on("creds.update", () => {
+      this.enqueueSaveCreds(authDir, saveCreds);
+    });
+
+    // Cache LID→phone from contacts (module behaviour).
+    socket.ev.on("contacts.upsert", (contacts) => {
+      for (const contact of contacts || []) {
+        const id = contact.id;
+        const phone = (contact as { phoneNumber?: string }).phoneNumber;
+        if (id?.endsWith("@lid") && phone) {
+          const phoneJid = phone.includes("@") ? phone : `${phone.replace(/\D/g, "")}@s.whatsapp.net`;
+          this.lidToPhoneCache.set(id, phoneJid);
+        }
+      }
+    });
+    socket.ev.on("contacts.update", (contacts) => {
+      for (const contact of contacts || []) {
+        const id = contact.id;
+        const phone = (contact as { phoneNumber?: string }).phoneNumber;
+        if (id?.endsWith("@lid") && phone) {
+          const phoneJid = phone.includes("@") ? phone : `${String(phone).replace(/\D/g, "")}@s.whatsapp.net`;
+          this.lidToPhoneCache.set(id, phoneJid);
+        }
+      }
+    });
+
     socket.ev.on("connection.update", async (update) => {
       if (update.qr) {
         session.qrBase64 = await QRCode.toDataURL(update.qr);
@@ -308,6 +443,7 @@ export class SessionManager {
       if (update.connection === "open") {
         session.status = "connected";
         session.qrBase64 = undefined;
+        session.browserLocked = true;
         session.phoneNumber = socket.user?.id?.split(":")[0];
         logger.info({ accountId: config.accountId, phone: session.phoneNumber }, "WhatsApp connected");
         await this.notifyConnection(session);
@@ -320,11 +456,18 @@ export class SessionManager {
         session.status = loggedOut ? "logged_out" : "disconnected";
         logger.warn({ accountId: config.accountId, code, loggedOut }, "WhatsApp connection closed");
         await this.notifyConnection(session);
+
+        // Rotate browser fingerprint when closed before QR/connect (module pattern).
+        if (!loggedOut && !session.browserLocked && session.status === "disconnected") {
+          session.browserIndex = (session.browserIndex + 1) % BROWSER_FALLBACKS.length;
+        }
+
         if (!loggedOut && session.shouldReconnect) {
           setTimeout(() => void this.ensureConnected(config), 5_000);
         }
       }
     });
+
     socket.ev.on("messages.upsert", async ({ messages, type }) => {
       if (type !== "notify") return;
       for (const message of messages) await this.notifyMessage(session, message);
@@ -338,9 +481,6 @@ export class SessionManager {
     const isGroup = remoteJid.endsWith("@g.us");
     let senderJid = isGroup ? (message.key.participant || remoteJid) : remoteJid;
 
-    // WhatsApp often addresses DMs by LID (`…@lid`) instead of phone
-    // (`…@s.whatsapp.net`). Resolve to phone when possible; otherwise keep
-    // the full `@lid` so Odoo does not treat LID digits as a phone number.
     if (senderJid.endsWith("@lid")) {
       const resolved = await this.resolveLidToPhone(session.config.accountId, senderJid);
       if (resolved) {
@@ -364,6 +504,7 @@ export class SessionManager {
       : typeof (content.extendedTextMessage as { text?: unknown })?.text === "string"
         ? (content.extendedTextMessage as { text: string }).text
         : "";
+
     await this.postWebhook(session, "incoming", {
       account_id: session.config.accountId,
       secret: session.config.webhookSecret,
@@ -397,11 +538,23 @@ export class SessionManager {
     endpoint: "incoming" | "connection",
     params: Record<string, unknown>,
   ): Promise<void> {
-    const url = session.config.callbackUrl.replace("/webhook/incoming", `/webhook/${endpoint}`);
+    const url = session.config.callbackUrl.replace(
+      "/open_whatsapp_connector/webhook/incoming",
+      `/open_whatsapp_connector/webhook/${endpoint}`,
+    ).replace("/webhook/incoming", `/webhook/${endpoint}`);
+
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    try {
+      const db = new URL(url).searchParams.get("db");
+      if (db) headers["X-Odoo-Database"] = db;
+    } catch {
+      /* ignore */
+    }
+
     try {
       const response = await fetch(url, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify({ jsonrpc: "2.0", params }),
       });
       if (!response.ok) logger.warn({ status: response.status, url }, "Odoo webhook rejected");
@@ -431,7 +584,6 @@ export class SessionManager {
       );
     }
     if (!this.isSocketOpen(session)) {
-      // Status can stay "connected" after a silent WS drop; force recovery.
       void this.markSocketUnhealthy(session, new Error("WebSocket not open"));
       throw new Error(
         `WhatsApp WebSocket is not open for account_id=${accountId}. ` +
@@ -443,12 +595,10 @@ export class SessionManager {
 
   private isSocketOpen(session: ManagedSession): boolean {
     const ws = session.socket?.ws as { readyState?: number } | undefined;
-    // WebSocket.OPEN === 1. If ws is missing, let Baileys decide.
     if (!ws || typeof ws.readyState !== "number") return true;
     return ws.readyState === 1;
   }
 
-  /** After a hung/failed send, drop the dead socket and reconnect so Odoo isn't stuck. */
   private async markSocketUnhealthy(session: ManagedSession, error: unknown): Promise<void> {
     const message = error instanceof Error ? error.message : String(error);
     const hung = /timed out|WebSocket not open|Connection Closed|not open/i.test(message);
@@ -487,12 +637,24 @@ export class SessionManager {
   private async writeConfig(config: SessionConfig): Promise<void> {
     const directory = this.sessionDir(config.accountId);
     await fs.mkdir(directory, { recursive: true });
-    await fs.writeFile(path.join(directory, "config.json"), JSON.stringify(config), "utf8");
+    await fs.writeFile(path.join(directory, "config.json"), JSON.stringify(config, null, 2), "utf8");
   }
 
   private async readConfig(accountId: string): Promise<SessionConfig | undefined> {
     try {
-      return JSON.parse(await fs.readFile(path.join(this.sessionDir(accountId), "config.json"), "utf8"));
+      const raw = JSON.parse(await fs.readFile(path.join(this.sessionDir(accountId), "config.json"), "utf8"));
+      // Accept both CapRover shape and a looser module-like shape.
+      if (raw.accountId && raw.callbackUrl && raw.webhookSecret) return raw as SessionConfig;
+      if (raw.account_id && raw.webhook_secret) {
+        return {
+          accountId: raw.account_id,
+          callbackUrl: raw.callback_url || raw.callbackUrl || "",
+          webhookSecret: raw.webhook_secret,
+          sendReadReceipts: raw.send_read_receipts !== false,
+          odooBaseUrl: raw.odoo_base_url,
+        };
+      }
+      return raw as SessionConfig;
     } catch {
       return undefined;
     }
@@ -504,10 +666,53 @@ export class SessionManager {
     return `${baseUrl.replace(/\/$/, "")}/open_whatsapp_connector/webhook/incoming?db=${encodeURIComponent(db)}`;
   }
 
-  /**
-   * Resolve a LID JID to a phone JID using Baileys auth reverse-mapping files.
-   * Returns null when unknown — caller should keep `@lid` rather than invent a phone.
-   */
+  private async maybeRestoreCredsFromBackup(authDir: string): Promise<void> {
+    const credsPath = path.join(authDir, CREDS_FILENAME);
+    const backupPath = path.join(authDir, CREDS_BACKUP_FILENAME);
+    try {
+      await fs.access(backupPath);
+    } catch {
+      return;
+    }
+    try {
+      await fs.access(credsPath);
+      const raw = await fs.readFile(credsPath, "utf8");
+      JSON.parse(raw);
+    } catch {
+      try {
+        await fs.copyFile(backupPath, credsPath);
+        logger.warn({ authDir }, "Restored creds.json from creds.backup.json");
+      } catch (err) {
+        logger.warn({ err, authDir }, "Failed to restore creds from backup");
+      }
+    }
+  }
+
+  private enqueueSaveCreds(authDir: string, saveCreds: () => Promise<void>): void {
+    const queue = credsSaveQueues.get(authDir) ?? Promise.resolve();
+    const next = queue
+      .then(async () => {
+        const credsPath = path.join(authDir, CREDS_FILENAME);
+        const backupPath = path.join(authDir, CREDS_BACKUP_FILENAME);
+        try {
+          const raw = await fs.readFile(credsPath, "utf8");
+          JSON.parse(raw);
+          await fs.copyFile(credsPath, backupPath);
+        } catch {
+          /* no valid existing creds to back up */
+        }
+        try {
+          await saveCreds();
+        } catch (err) {
+          logger.warn({ err, authDir }, "Failed saving WhatsApp credentials");
+        }
+      })
+      .catch((err) => {
+        logger.warn({ err, authDir }, "WhatsApp credentials save queue error");
+      });
+    credsSaveQueues.set(authDir, next);
+  }
+
   private async resolveLidToPhone(accountId: string, lidJid: string): Promise<string | null> {
     const cached = this.lidToPhoneCache.get(lidJid);
     if (cached) return cached;
@@ -538,7 +743,6 @@ export class SessionManager {
     return null;
   }
 
-  /** Build the WhatsApp JID for outbound send; fixes bare LID digits mis-stored as phones. */
   private async resolveRecipientJid(accountId: string, number: string): Promise<string> {
     const raw = (number || "").trim();
     if (!raw) throw new Error("Recipient number is empty");
@@ -560,8 +764,6 @@ export class SessionManager {
     const digits = raw.replace(/\D/g, "");
     if (!digits) throw new Error(`Invalid recipient number: ${number}`);
 
-    // Existing Odoo channels may store bare LID digits (no @). Prefer phone
-    // mapping; else send as @lid for long IDs (real E.164 phones are shorter).
     const asLid = `${digits}@lid`;
     const resolved = await this.resolveLidToPhone(accountId, asLid);
     if (resolved) return resolved;

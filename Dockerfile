@@ -18,6 +18,8 @@ COPY package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 COPY --from=build /app/dist ./dist
 RUN mkdir -p /data/sessions
+# CapRover must map a Persistent Directory here or Force Rebuild wipes WhatsApp QR link.
+VOLUME ["/data/sessions"]
 
 EXPOSE 3100
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \

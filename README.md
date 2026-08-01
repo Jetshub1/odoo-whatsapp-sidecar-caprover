@@ -12,13 +12,47 @@ redistribute proprietary Odoo connector code.
 - API-key-protected HTTP API for multiple Odoo databases/accounts
 - Persistent Baileys sessions, automatically restored after redeploy/restart
 - Soft disconnect keeps credentials; logout wipes them (matches Odoo Connect flow)
+- `creds.backup.json` + queued saves (survives mid-deploy kills better)
+- Graceful SIGTERM on CapRover rebuild (does **not** logout / wipe auth)
 - LID → phone resolution so replies go to real numbers (not fake `+698…` Sent To)
+- Browser fingerprint fallbacks (Safari → Chrome → Desktop), like the module sidecar
 - QR pairing, connection status, logout, text messages, and media messages
 - WhatsApp blocklist fetch / block / unblock (used by Odoo "Sync from WhatsApp")
 - JSON-RPC callbacks to Odoo for connection changes and inbound text messages
-- Container health endpoint at `GET /health`
+- Container health endpoint at `GET /health` (includes `sessions_on_disk`)
 - Compatible empty history-import endpoints, so Odoo's post-pairing import
   wizard completes without requesting an unsupported full history sync
+
+## Why Force Rebuild asks for a new QR
+
+CapRover rebuilds replace the **container filesystem**. WhatsApp linked-device
+credentials live under `SESSIONS_DIR` (default `/data/sessions`). If that path
+is **not** a CapRover **Persistent Directory**, every Force Rebuild looks like a
+new phone and WhatsApp requires a new QR scan.
+
+This sidecar follows the original module behaviour as closely as practical for a
+slim MIT gateway: soft disconnect, creds backup, auto-restore on boot, no wipe
+on SIGTERM. Software alone cannot keep the link if the volume is ephemeral.
+
+### CapRover checklist (do this once)
+
+1. **App Configs → Persistent Directories** — exactly:
+
+   | Label | Path in App |
+   | --- | --- |
+   | `whatsapp-sessions` | `/data/sessions` |
+
+2. Env: `SESSIONS_DIR=/data/sessions` (must match the mount).
+3. After a rebuild, check health **before** scanning QR again:
+
+   ```bash
+   curl -s https://sidecar.example.com/health | jq .
+   ```
+
+   You want `sessions_on_disk` to list your account id(s). If it is `[]`, the
+   volume is missing or pointed at the wrong path — fix CapRover, then Connect
+   once and scan QR. Later rebuilds should reconnect without a new scan.
+4. Only **Logout** in Odoo (or deleting the volume) should force a new QR.
 
 ## Deploy with CapRover
 
@@ -36,23 +70,17 @@ redistribute proprietary Odoo connector code.
    # SEND_TIMEOUT_MS=20000
    ```
 
-6. In **App Configs → Persistent Directories**, add a persistent volume:
-
-   | Label | Path in App |
-   | --- | --- |
-   | `whatsapp-sessions` | `/data/sessions` |
-
-   Session credentials are lost after a redeploy if this mount is omitted.
+6. Add the **Persistent Directory** from the checklist above (required).
 7. Deploy from the public GitHub repository. CapRover reads
    [`captain-definition`](captain-definition) and builds the included
    [`Dockerfile`](Dockerfile).
 8. Verify the app:
 
    ```bash
-   curl https://sidecar.example.com/health
+   curl -s https://sidecar.example.com/health
    ```
 
-   A healthy response contains `{"status":"ok","sessions":{}}`.
+   Look for `"status":"ok"` and, after pairing, non-empty `sessions_on_disk`.
 
 ## Configure Odoo
 
