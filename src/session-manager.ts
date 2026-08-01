@@ -55,6 +55,8 @@ export class SessionManager {
   private readonly sessions = new Map<string, ManagedSession>();
   /** Minimal outbound message cache so Baileys retry / getMessage can resolve. */
   private readonly messageStore = new Map<string, WAMessage["message"]>();
+  /** LID JID → phone JID cache (e.g. 698…@lid → 6013…@s.whatsapp.net). */
+  private readonly lidToPhoneCache = new Map<string, string>();
 
   constructor(private readonly sessionsDir: string) {}
 
@@ -149,8 +151,8 @@ export class SessionManager {
       throw new Error("account_id, to, and body are required");
     }
     const session = this.requireConnected(accountId);
-    const jid = this.toJid(to);
-    logger.info({ accountId, jid }, "Sending text message");
+    const jid = await this.resolveRecipientJid(accountId, to);
+    logger.info({ accountId, jid, to }, "Sending text message");
     try {
       const result = await withTimeout(
         session.socket!.sendMessage(jid, { text: body }),
@@ -181,7 +183,7 @@ export class SessionManager {
       throw new Error("account_id, to, media_base64, and mimetype are required");
     }
     const session = this.requireConnected(accountId);
-    const jid = this.toJid(to);
+    const jid = await this.resolveRecipientJid(accountId, to);
     const buffer = Buffer.from(mediaBase64, "base64");
     const message = mimetype.startsWith("image/")
       ? { image: buffer, caption: caption || "" }
@@ -190,7 +192,7 @@ export class SessionManager {
         : mimetype.startsWith("audio/")
           ? { audio: buffer, mimetype, ptt: false }
           : { document: buffer, mimetype, fileName: filename || "attachment" };
-    logger.info({ accountId, jid, mimetype }, "Sending media message");
+    logger.info({ accountId, jid, to, mimetype }, "Sending media message");
     try {
       const result = await withTimeout(
         session.socket!.sendMessage(jid, message),
@@ -223,7 +225,10 @@ export class SessionManager {
     block: boolean,
   ): Promise<{ ok: boolean }> {
     const session = this.requireConnected(accountId);
-    await session.socket!.updateBlockStatus(this.toJid(jid), block ? "block" : "unblock");
+    await session.socket!.updateBlockStatus(
+      await this.resolveRecipientJid(accountId, jid),
+      block ? "block" : "unblock",
+    );
     return { ok: true };
   }
 
@@ -327,8 +332,32 @@ export class SessionManager {
   }
 
   private async notifyMessage(session: ManagedSession, message: WAMessage): Promise<void> {
-    const remoteJid = message.key.remoteJid || "";
+    let remoteJid = message.key.remoteJid || "";
     if (!remoteJid || remoteJid === "status@broadcast") return;
+
+    const isGroup = remoteJid.endsWith("@g.us");
+    let senderJid = isGroup ? (message.key.participant || remoteJid) : remoteJid;
+
+    // WhatsApp often addresses DMs by LID (`…@lid`) instead of phone
+    // (`…@s.whatsapp.net`). Resolve to phone when possible; otherwise keep
+    // the full `@lid` so Odoo does not treat LID digits as a phone number.
+    if (senderJid.endsWith("@lid")) {
+      const resolved = await this.resolveLidToPhone(session.config.accountId, senderJid);
+      if (resolved) {
+        senderJid = resolved;
+        if (!isGroup) remoteJid = resolved;
+      } else {
+        logger.warn(
+          { accountId: session.config.accountId, lid: senderJid },
+          "Could not resolve LID to phone; forwarding @lid to Odoo",
+        );
+      }
+    }
+
+    const from = senderJid.endsWith("@lid")
+      ? `${senderJid.split("@")[0].split(":")[0]}@lid`
+      : senderJid.split("@")[0].split(":")[0];
+
     const content = message.message || {};
     const text = typeof content.conversation === "string"
       ? content.conversation
@@ -340,14 +369,14 @@ export class SessionManager {
       secret: session.config.webhookSecret,
       messages: [{
         id: message.key.id,
-        from: remoteJid.split("@")[0],
+        from,
         chat_jid: remoteJid,
         sender_name: message.pushName || "",
         timestamp: Number(message.messageTimestamp || Date.now() / 1000),
         type: "text",
         text: { body: text },
-        chat_type: remoteJid.endsWith("@g.us") ? "group" : "direct",
-        participant: message.key.participant || undefined,
+        chat_type: isGroup ? "group" : "direct",
+        participant: isGroup ? senderJid : undefined,
         from_me: Boolean(message.key.fromMe),
       }],
     });
@@ -475,19 +504,71 @@ export class SessionManager {
     return `${baseUrl.replace(/\/$/, "")}/open_whatsapp_connector/webhook/incoming?db=${encodeURIComponent(db)}`;
   }
 
-  private toJid(number: string): string {
+  /**
+   * Resolve a LID JID to a phone JID using Baileys auth reverse-mapping files.
+   * Returns null when unknown — caller should keep `@lid` rather than invent a phone.
+   */
+  private async resolveLidToPhone(accountId: string, lidJid: string): Promise<string | null> {
+    const cached = this.lidToPhoneCache.get(lidJid);
+    if (cached) return cached;
+
+    let lidNumber = lidJid.split("@")[0] || "";
+    if (lidNumber.includes(":")) lidNumber = lidNumber.split(":")[0];
+    if (!lidNumber) return null;
+
+    const reverseFile = path.join(
+      this.sessionsDir,
+      accountId,
+      `lid-mapping-${lidNumber}_reverse.json`,
+    );
+    try {
+      const raw = await fs.readFile(reverseFile, "utf8");
+      const phoneNumber = JSON.parse(raw);
+      if (phoneNumber && typeof phoneNumber === "string") {
+        const phoneJid = phoneNumber.includes("@")
+          ? phoneNumber
+          : `${phoneNumber.replace(/\D/g, "")}@s.whatsapp.net`;
+        this.lidToPhoneCache.set(lidJid, phoneJid);
+        logger.info({ lid: lidJid, phone: phoneJid }, "Resolved LID to phone");
+        return phoneJid;
+      }
+    } catch {
+      /* no mapping yet */
+    }
+    return null;
+  }
+
+  /** Build the WhatsApp JID for outbound send; fixes bare LID digits mis-stored as phones. */
+  private async resolveRecipientJid(accountId: string, number: string): Promise<string> {
     const raw = (number || "").trim();
     if (!raw) throw new Error("Recipient number is empty");
+
     if (raw.includes("@")) {
-      // Keep group/newsletter JIDs; strip a leading + from PN JIDs only.
-      if (raw.endsWith("@s.whatsapp.net") || raw.endsWith("@lid")) {
+      if (raw.endsWith("@lid")) {
+        const resolved = await this.resolveLidToPhone(accountId, raw);
+        if (resolved) return resolved;
+        const [user, host] = raw.split("@");
+        return `${user.replace(/^\+/, "").split(":")[0]}@${host}`;
+      }
+      if (raw.endsWith("@s.whatsapp.net")) {
         const [user, host] = raw.split("@");
         return `${user.replace(/^\+/, "").split(":")[0]}@${host}`;
       }
       return raw;
     }
+
     const digits = raw.replace(/\D/g, "");
     if (!digits) throw new Error(`Invalid recipient number: ${number}`);
+
+    // Existing Odoo channels may store bare LID digits (no @). Prefer phone
+    // mapping; else send as @lid for long IDs (real E.164 phones are shorter).
+    const asLid = `${digits}@lid`;
+    const resolved = await this.resolveLidToPhone(accountId, asLid);
+    if (resolved) return resolved;
+    if (digits.length >= 14) {
+      logger.warn({ accountId, digits }, "Treating long bare digits as @lid (not a phone)");
+      return asLid;
+    }
     return `${digits}@s.whatsapp.net`;
   }
 }

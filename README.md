@@ -12,6 +12,7 @@ redistribute proprietary Odoo connector code.
 - API-key-protected HTTP API for multiple Odoo databases/accounts
 - Persistent Baileys sessions, automatically restored after redeploy/restart
 - Soft disconnect keeps credentials; logout wipes them (matches Odoo Connect flow)
+- LID → phone resolution so replies go to real numbers (not fake `+698…` Sent To)
 - QR pairing, connection status, logout, text messages, and media messages
 - WhatsApp blocklist fetch / block / unblock (used by Odoo "Sync from WhatsApp")
 - JSON-RPC callbacks to Odoo for connection changes and inbound text messages
